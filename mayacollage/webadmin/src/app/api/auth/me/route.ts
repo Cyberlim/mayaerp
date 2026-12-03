@@ -40,26 +40,23 @@ export async function GET() {
     
     let userObj: any = null;
 
-    // 1. Check MongoDB
-    try {
-      await connectToDatabase();
-      const user = await User.findById(decoded.id).select('-password');
-      if (user) {
-        userObj = user.toObject();
-      }
-    } catch (_) {}
+    // Query MongoDB and PostgreSQL in parallel for fast response
+    const [mongoRes, pgRes] = await Promise.allSettled([
+      (async () => {
+        await connectToDatabase();
+        const user = await User.findById(decoded.id).select('-password');
+        return user ? user.toObject() : null;
+      })(),
+      pgQuery(
+        `SELECT id, email, role, first_name as "firstName", last_name as "lastName", phone, address, dob, gender, employee_id as "employeeId", status, profile_photo as "profilePhoto", department, designation FROM users WHERE id = $1 OR email = $2 LIMIT 1`,
+        [decoded.id, decoded.email || '']
+      )
+    ]);
 
-    // 2. Fallback to PostgreSQL
-    if (!userObj) {
-      try {
-        const pgRes = await pgQuery(
-          `SELECT id, email, role, first_name as "firstName", last_name as "lastName", phone, address, dob, gender, employee_id as "employeeId", status, profile_photo as "profilePhoto", department, designation FROM users WHERE id = $1 OR email = $2 LIMIT 1`,
-          [decoded.id, decoded.email || '']
-        );
-        if (pgRes.rows.length > 0) {
-          userObj = pgRes.rows[0];
-        }
-      } catch (_) {}
+    if (mongoRes.status === 'fulfilled' && mongoRes.value) {
+      userObj = mongoRes.value;
+    } else if (pgRes.status === 'fulfilled' && pgRes.value.rows.length > 0) {
+      userObj = pgRes.value.rows[0];
     }
 
     if (!userObj) {

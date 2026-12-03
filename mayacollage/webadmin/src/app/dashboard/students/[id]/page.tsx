@@ -1008,6 +1008,8 @@ export default function StudentDetailScreen() {
         fetchStudentData(true);
 
         if (data.transaction) {
+          const txnBreakup = Array.isArray(data.transaction.breakup) && data.transaction.breakup.length > 0 ? data.transaction.breakup : undefined;
+          const txnAddons = txnBreakup ? txnBreakup.filter((b: any) => b.isAddon).map((b: any) => ({ name: b.particulars || b.category, amount: Number(b.due ?? b.amount ?? 0) })) : undefined;
           setSelectedReceipt({
             ...data.transaction,
             type: "student",
@@ -1015,13 +1017,15 @@ export default function StudentDetailScreen() {
             studentId: studentData.studentId || studentData.admissionNumber,
             course: selectedCourse?.name,
             branch: selectedBranch?.name,
-            categoryName: categoryName,
+            categoryName: data.transaction.categoryName || categoryName,
             amount: data.transaction.amount,
             date: data.transaction.paymentDate || data.transaction.createdAt,
             transactionId: data.transaction.transactionId,
             receiptNumber: data.transaction.receiptNumber || data.receiptNumber || payFeeForm.receiptNumber?.trim(),
             paymentMethod: data.transaction.paymentMethod || payFeeForm.paymentMethod,
-            notes: data.transaction.notes || payFeeForm.notes
+            notes: data.transaction.notes || payFeeForm.notes,
+            breakdown: txnBreakup,
+            addonItems: txnAddons && txnAddons.length > 0 ? txnAddons : undefined
           });
           setIsReceiptModalOpen(true);
         }
@@ -3257,6 +3261,8 @@ export default function StudentDetailScreen() {
                                   <div className="flex items-center justify-center gap-2">
                                     <button
                                       onClick={() => {
+                                        const txnBreakup = Array.isArray(txn.breakup) && txn.breakup.length > 0 ? txn.breakup : undefined;
+                                        const txnAddons = txnBreakup ? txnBreakup.filter((b: any) => b.isAddon).map((b: any) => ({ name: b.particulars || b.category, amount: Number(b.due ?? b.amount ?? 0) })) : undefined;
                                         setSelectedReceipt({
                                           ...txn,
                                           type: "student",
@@ -3270,7 +3276,9 @@ export default function StudentDetailScreen() {
                                           transactionId: txn.transactionId,
                                           receiptNumber: txn.receiptNumber || txn.transactionId,
                                           paymentMethod: txn.paymentMethod || "Cash",
-                                          notes: txn.notes
+                                          notes: txn.notes,
+                                          breakdown: txnBreakup,
+                                          addonItems: txnAddons && txnAddons.length > 0 ? txnAddons : undefined
                                         });
                                         setIsReceiptModalOpen(true);
                                       }}

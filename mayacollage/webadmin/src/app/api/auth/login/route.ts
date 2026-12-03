@@ -67,51 +67,52 @@ export async function POST(request: Request) {
 
     let user: any = null;
 
-    // 1. Try finding in MongoDB
-    try {
-      await connectToDatabase();
-      user = await User.findOne({
-        $or: [
-          { email: cleanLower },
-          { email: cleanInput },
-          { employeeId: cleanInput }
-        ]
-      });
-    } catch (mongoErr) {
-      console.warn("Mongo find error in login:", mongoErr);
+    // Run MongoDB and PostgreSQL lookups in parallel so login doesn't wait sequentially on a slow DB
+    const [mongoResult, pgResult] = await Promise.allSettled([
+      (async () => {
+        await connectToDatabase();
+        return await User.findOne({
+          $or: [
+            { email: cleanLower },
+            { email: cleanInput },
+            { employeeId: cleanInput }
+          ]
+        });
+      })(),
+      pgQuery(
+        `SELECT * FROM users WHERE LOWER(email) = $1 OR employee_id = $2 LIMIT 1`,
+        [cleanLower, cleanInput]
+      )
+    ]);
+
+    if (mongoResult.status === 'fulfilled' && mongoResult.value) {
+      user = mongoResult.value;
+    } else if (mongoResult.status === 'rejected') {
+      console.warn("Mongo find error in login:", mongoResult.reason);
     }
 
-    // 2. If not found in MongoDB, check PostgreSQL users table
-    if (!user) {
-      try {
-        const pgRes = await pgQuery(
-          `SELECT * FROM users WHERE LOWER(email) = $1 OR employee_id = $2 LIMIT 1`,
-          [cleanLower, cleanInput]
-        );
-        if (pgRes.rows.length > 0) {
-          const row = pgRes.rows[0];
-          user = {
-            _id: row.id,
-            id: row.id,
-            email: row.email,
-            password: row.password,
-            role: row.role,
-            firstName: row.first_name,
-            lastName: row.last_name,
-            phone: row.phone,
-            address: row.address,
-            dob: row.dob,
-            gender: row.gender,
-            employeeId: row.employee_id,
-            status: row.status,
-            profilePhoto: row.profile_photo,
-            department: row.department,
-            designation: row.designation
-          };
-        }
-      } catch (pgErr) {
-        console.warn("PostgreSQL find error in login:", pgErr);
-      }
+    if (!user && pgResult.status === 'fulfilled' && pgResult.value.rows.length > 0) {
+      const row = pgResult.value.rows[0];
+      user = {
+        _id: row.id,
+        id: row.id,
+        email: row.email,
+        password: row.password,
+        role: row.role,
+        firstName: row.first_name,
+        lastName: row.last_name,
+        phone: row.phone,
+        address: row.address,
+        dob: row.dob,
+        gender: row.gender,
+        employeeId: row.employee_id,
+        status: row.status,
+        profilePhoto: row.profile_photo,
+        department: row.department,
+        designation: row.designation
+      };
+    } else if (!user && pgResult.status === 'rejected') {
+      console.warn("PostgreSQL find error in login:", pgResult.reason);
     }
 
     if (!user) {

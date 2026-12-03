@@ -1,6 +1,7 @@
 "use client";
 
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { io, Socket } from 'socket.io-client';
 
 const SocketContext = createContext<Socket | null>(null);
@@ -11,13 +12,23 @@ export const useSocket = () => {
 
 export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
   const [socket, setSocket] = useState<Socket | null>(null);
+  const pathname = usePathname();
 
   useEffect(() => {
-    // Determine the backend URL
-    const backendUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000';
-    
+    // Only connect Socket.IO on student detail views where live updates are used; skip public/login/dashboard pages
+    const needsSocket = pathname?.includes('/students/');
+    if (!needsSocket) {
+      return;
+    }
+
+    const backendUrl = process.env.NEXT_PUBLIC_API_URL;
+    if (!backendUrl) return;
+
     const socketInstance = io(backendUrl, {
-      transports: ['websocket', 'polling'], 
+      transports: ['websocket'],
+      reconnectionAttempts: 3,
+      reconnectionDelay: 2000,
+      timeout: 5000,
     });
 
     socketInstance.on('connect', () => {
@@ -32,8 +43,9 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
 
     return () => {
       socketInstance.disconnect();
+      setSocket(null);
     };
-  }, []);
+  }, [pathname]);
 
   return (
     <SocketContext.Provider value={socket}>

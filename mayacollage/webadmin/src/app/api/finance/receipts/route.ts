@@ -134,19 +134,32 @@ export async function GET(request: Request) {
 function formatStudentReceipt(row: any) {
   const name = `${row.student_first_name || ''} ${row.student_last_name || ''}`.trim() || 'Student';
   const idNumber = row.student_code || row.student_enrollment_number || row.student_admission_number || 'PENDING';
+  let parsedBreakup: any[] = [];
+  try {
+    parsedBreakup = typeof row.breakup === 'string' ? JSON.parse(row.breakup) : (Array.isArray(row.breakup) ? row.breakup : []);
+  } catch (_) {
+    parsedBreakup = [];
+  }
+  const addonItems = parsedBreakup.filter((b: any) => b && b.isAddon).map((b: any) => ({
+    name: b.particulars || b.categoryName || b.category || 'Add-on',
+    amount: Number(b.due ?? b.amount ?? 0)
+  }));
 
   return {
     receiptType: 'Student Fee Receipt',
     type: 'student',
     _id: row.id,
     id: row.id,
+    studentId: row.student_id,
     receiptNumber: row.receipt_number || `RCP-STU-${row.id?.slice(-8).toUpperCase()}`,
     transactionId: row.transaction_id || `TXN-${row.id?.slice(-6)}`,
     date: row.payment_date || row.created_at,
     name,
     idNumber,
     course: row.course_name || 'Academic Program',
+    program: row.course_name || 'Academic Program',
     branch: row.branch_name || 'Main Campus',
+    category: row.category || 'tuition',
     categoryName: row.category_name || row.category?.toUpperCase() || 'TUITION FEE',
     amount: Number(row.amount) || 0,
     paymentMethod: row.payment_method || 'Cash',
@@ -154,6 +167,9 @@ function formatStudentReceipt(row: any) {
     academicYear: row.academic_year || 'Year 1',
     collectedBy: row.collected_by || 'Admin Finance',
     notes: row.notes || 'Institutional tuition and academic dues receipt',
+    breakup: parsedBreakup,
+    breakdown: parsedBreakup.length > 0 ? parsedBreakup : undefined,
+    addonItems: addonItems.length > 0 ? addonItems : undefined,
     status: row.status || 'Completed'
   };
 }

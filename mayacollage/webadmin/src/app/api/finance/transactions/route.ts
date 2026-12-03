@@ -174,31 +174,56 @@ export async function POST(request: Request) {
     feesObj.years.sort((a: any, b: any) => a.year - b.year);
 
     // If any addon items (Uniform, Tie, Kit, Blazer, etc.) were passed from UI, ensure they exist in target year components
+    const addonNormalizedNames = new Set<string>();
+    const addonDisplayNames: string[] = [];
     if (Array.isArray(addonItems) && addonItems.length > 0) {
       const targetYearObj = feesObj.years.find((y: any) => y.year === yrNum);
       if (targetYearObj) {
-        if (!Array.isArray(targetYearObj.components)) {
+        if (!Array.isArray(targetYearObj.components) || targetYearObj.components.length === 0) {
           targetYearObj.components = [];
+          const legacyLabels: Record<string, string> = {
+            tuition: 'Tuition Fee',
+            exam: 'Exam Fee',
+            transport: 'Transport Fee',
+            other: 'Other Fee'
+          };
+          for (const key of ['tuition', 'exam', 'transport', 'other']) {
+            const slot = targetYearObj[key];
+            if (slot && ((Number(slot.total) || 0) > 0 || (Number(slot.paid) || 0) > 0)) {
+              targetYearObj.components.push({
+                category: legacyLabels[key],
+                title: legacyLabels[key],
+                amount: Number(slot.total) || 0,
+                paid: Number(slot.paid) || 0,
+                frequency: 'Annual'
+              });
+            }
+          }
         }
         addonItems.forEach((ai: any) => {
           const aiName = (ai.name || ai.title || ai.category || "Add-on").trim();
           const aiCode = (ai.code || ai.category || aiName).toLowerCase().replace(/[^a-z0-9]/g, '');
+          const aiNameNorm = aiName.toLowerCase().replace(/[^a-z0-9]/g, '');
           const aiAmt = Number(ai.amount) || 0;
           if (aiAmt > 0) {
+            addonNormalizedNames.add(aiNameNorm);
+            if (aiCode) addonNormalizedNames.add(aiCode);
+            addonDisplayNames.push(aiName);
+
             const existingComp = targetYearObj.components.find((c: any) => {
               const cNorm = (c.category || c.title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-              return cNorm === aiCode || cNorm === aiName.toLowerCase().replace(/[^a-z0-9]/g, '');
+              return cNorm === aiCode || cNorm === aiNameNorm;
             });
             if (existingComp) {
-              if (Number(existingComp.amount || 0) < aiAmt) {
-                existingComp.amount = aiAmt;
-              }
+              existingComp.amount = Math.max(Number(existingComp.paid) || 0, aiAmt);
+              existingComp.isAddon = true;
             } else {
               targetYearObj.components.push({
                 category: aiName,
                 title: aiName,
                 amount: aiAmt,
                 paid: 0,
+                isAddon: true,
                 frequency: "One Time"
               });
             }
@@ -358,6 +383,35 @@ export async function POST(request: Request) {
     }
 
     const txnUUID = `txn_${Date.now()}_${randomSuffix}`;
+    const txnDateObj = paymentDate ? new Date(paymentDate) : new Date();
+
+    // Build persisted breakup for receipt display (uses explicit body.breakup if sent, otherwise derives from target year components including selected add-ons)
+    let persistedBreakup: any[] = Array.isArray(body.breakup) && body.breakup.length > 0 ? body.breakup : [];
+    if (persistedBreakup.length === 0) {
+      const targetYrAfter = feesObj.years.find((y: any) => y.year === yrNum);
+      if (targetYrAfter && Array.isArray(targetYrAfter.components) && targetYrAfter.components.length > 0) {
+        persistedBreakup = targetYrAfter.components.map((c: any) => {
+          const cName = c.category || c.title || 'Fee Item';
+          const cNorm = cName.toLowerCase().replace(/[^a-z0-9]/g, '');
+          const cDue = Number(c.amount) || 0;
+          const cPaid = Number(c.paid) || 0;
+          return {
+            particulars: cName,
+            category: cName,
+            due: cDue,
+            paid: cPaid,
+            balance: Math.max(0, cDue - cPaid),
+            isAddon: Boolean(c.isAddon) || addonNormalizedNames.has(cNorm),
+            dueDate: txnDateObj.toISOString()
+          };
+        });
+      }
+    }
+
+    const baseCategoryName = categoryName || catCode.toUpperCase();
+    const finalCategoryName = addonDisplayNames.length > 0 && !addonDisplayNames.every(n => baseCategoryName.toLowerCase().includes(n.toLowerCase()))
+      ? `${baseCategoryName} + ${addonDisplayNames.join(', ')}`
+      : baseCategoryName;
 
     // 4. Insert transaction into PostgreSQL
     const insertTxnRes = await pgQuery(`
@@ -374,9 +428,9 @@ export async function POST(request: Request) {
       finalReceiptNo,
       payNum,
       catCode,
-      categoryName || catCode.toUpperCase(),
-      JSON.stringify(body.breakup || []),
-      paymentDate ? new Date(paymentDate) : new Date(),
+      finalCategoryName,
+      JSON.stringify(persistedBreakup),
+      txnDateObj,
       paymentMethod || 'Cash',
       txnId,
       'Completed',

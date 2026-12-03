@@ -48,11 +48,85 @@ export default function ReceiptModal({ isOpen, onClose, receiptData }: ReceiptMo
 
   const amount = Number(receiptData.amount) || 0;
 
-  // Calculate table totals dynamically from breakdown if present
+  // Normalize itemized breakdown from either `breakdown` or persisted `breakup`
+  const rawBreakdown: any[] =
+    Array.isArray(receiptData.breakdown) && receiptData.breakdown.length > 0
+      ? receiptData.breakdown
+      : (Array.isArray(receiptData.breakup) && receiptData.breakup.length > 0
+          ? receiptData.breakup.map((b: any) => ({
+              particulars: b.particulars || b.categoryName || b.category || "Fee Item",
+              due: Number(b.due ?? b.amount ?? 0),
+              paid: Number(b.paid ?? b.received ?? b.amount ?? 0),
+              balance: Number(b.balance ?? Math.max(0, Number(b.due ?? b.amount ?? 0) - Number(b.paid ?? b.received ?? b.amount ?? 0))),
+              isAddon: Boolean(b.isAddon),
+              dueDate: b.dueDate
+            }))
+          : []);
+
+  const explicitAddons: any[] = Array.isArray(receiptData.addonItems) && receiptData.addonItems.length > 0
+    ? receiptData.addonItems
+    : rawBreakdown
+        .filter((b: any) => b.isAddon)
+        .map((b: any) => ({
+          name: b.particulars || b.categoryName || b.category || "Add-on",
+          amount: Number(b.due ?? b.amount ?? 0)
+        }));
+
+  // Ensure any explicit addonItems not already in rawBreakdown appear in the Fee Detail table
+  const effectiveBreakdown: any[] = [...rawBreakdown];
+  if (explicitAddons.length > 0 && effectiveBreakdown.length > 0) {
+    const existingSet = new Set(
+      effectiveBreakdown.map((b: any) => String(b.particulars || b.category || "").toLowerCase().replace(/[^a-z0-9]/g, ""))
+    );
+    explicitAddons.forEach((a: any) => {
+      const aName = a.name || a.title || a.category || "Add-on";
+      const aNorm = aName.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (!existingSet.has(aNorm)) {
+        const aAmt = Number(a.amount) || 0;
+        effectiveBreakdown.push({
+          particulars: aName,
+          due: aAmt,
+          paid: Number(a.paid) || 0,
+          balance: Math.max(0, aAmt - (Number(a.paid) || 0)),
+          isAddon: true,
+          dueDate: receiptData.date
+        });
+      }
+    });
+  } else if (explicitAddons.length > 0 && effectiveBreakdown.length === 0) {
+    // No standard breakdown passed, but add-ons were selected: build rows for base fee (if any remaining) + add-ons
+    const addonTotal = explicitAddons.reduce((s, a) => s + (Number(a.amount) || 0), 0);
+    const baseAmt = Math.max(0, amount - addonTotal);
+    if (baseAmt > 0) {
+      effectiveBreakdown.push({
+        particulars: receiptData.categoryName || receiptData.category || "Tuition & Institutional Fee",
+        due: baseAmt,
+        paid: baseAmt,
+        balance: 0,
+        dueDate: receiptData.date
+      });
+    }
+    let rem = Math.max(0, amount - baseAmt);
+    explicitAddons.forEach((a: any) => {
+      const aAmt = Number(a.amount) || 0;
+      const aPaid = Math.min(rem, aAmt);
+      rem = Math.max(0, rem - aPaid);
+      effectiveBreakdown.push({
+        particulars: a.name || a.title || a.category || "Add-on",
+        due: aAmt,
+        paid: aPaid,
+        balance: Math.max(0, aAmt - aPaid),
+        isAddon: true,
+        dueDate: receiptData.date
+      });
+    });
+  }
+
+  // Calculate table totals dynamically from effectiveBreakdown if present
   let tableTotalDue = 0;
   let tableTotalPaid = 0;
-  if (Array.isArray(receiptData.breakdown) && receiptData.breakdown.length > 0) {
-    receiptData.breakdown.forEach((item: any, idx: number) => {
+  if (effectiveBreakdown.length > 0) {
+    effectiveBreakdown.forEach((item: any, idx: number) => {
       tableTotalDue += Number(item.due ?? item.amount ?? 0);
       tableTotalPaid += Number(item.paid ?? item.received ?? (idx === 0 ? amount : 0));
     });
@@ -336,6 +410,14 @@ export default function ReceiptModal({ isOpen, onClose, receiptData }: ReceiptMo
                   <span className="w-36 text-slate-500 font-semibold">Fee Category</span>
                   <span className="font-bold text-slate-800">: {receiptData.categoryName || receiptData.category || "General"}</span>
                 </div>
+                {explicitAddons.length > 0 && (
+                  <div className="flex">
+                    <span className="w-36 text-slate-500 font-semibold shrink-0">Selected Add-ons</span>
+                    <span className="font-bold text-amber-800">
+                      : {explicitAddons.map((a: any) => `${a.name || a.title || a.particulars} (₹${Number(a.amount ?? a.due ?? 0).toLocaleString("en-IN")})`).join(", ")}
+                    </span>
+                  </div>
+                )}
                 {receiptData.lastSlipNumber && (
                   <div className="flex">
                     <span className="w-36 text-slate-500 font-semibold">Previous Receipt</span>
@@ -364,17 +446,26 @@ export default function ReceiptModal({ isOpen, onClose, receiptData }: ReceiptMo
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {receiptData.breakdown && receiptData.breakdown.length > 0 ? (
-                  receiptData.breakdown.map((item: any, idx: number) => {
+                {effectiveBreakdown.length > 0 ? (
+                  effectiveBreakdown.map((item: any, idx: number) => {
                     const itemDue = Number(item.due ?? item.amount ?? 0);
                     const itemPaid = Number(item.paid ?? item.received ?? (idx === 0 ? amount : 0));
                     const itemBal = Math.max(0, itemDue - itemPaid);
                     const formattedDueDate = item.dueDate ? formatDate(item.dueDate) : dateStr;
                     return (
-                      <tr key={idx} className="hover:bg-slate-50/70 font-medium text-slate-800">
+                      <tr key={idx} className={`hover:bg-slate-50/70 font-medium text-slate-800 ${item.isAddon ? "bg-amber-50/35" : ""}`}>
                         <td className="py-1.5 px-3 text-center text-slate-400 font-mono text-[11px]">{idx + 1}</td>
                         <td className="py-1.5 px-3 text-slate-500 font-mono text-[11px]">{formattedDueDate}</td>
-                        <td className="py-1.5 px-3 font-bold text-slate-900">{item.particulars || item.description || item.category}</td>
+                        <td className="py-1.5 px-3 font-bold text-slate-900">
+                          <span className="inline-flex items-center gap-1.5 flex-wrap">
+                            <span>{item.particulars || item.description || item.category}</span>
+                            {item.isAddon && (
+                              <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                                Add-on
+                              </span>
+                            )}
+                          </span>
+                        </td>
                         <td className="py-1.5 px-3 text-right font-mono font-semibold text-slate-800">
                           {itemDue.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </td>

@@ -18,6 +18,22 @@ export default function DashboardLayout({
   }, []);
 
   useEffect(() => {
+    // Instant hydration from localStorage while /api/auth/me refreshes in background
+    try {
+      const cachedRaw = localStorage.getItem('mayaerp_user');
+      if (cachedRaw) {
+        const u = JSON.parse(cachedRaw);
+        if (u && (u.firstName || u.name)) {
+          const full = u.name || `${u.firstName || ''} ${u.lastName || ''}`.trim();
+          setUserProfile({
+            name: full,
+            role: u.role || 'Admin',
+            photo: u.profilePhoto || `https://ui-avatars.com/api/?name=${encodeURIComponent(full)}&background=f43f5e&color=fff`
+          });
+        }
+      }
+    } catch {}
+
     fetch('/api/auth/me')
       .then(res => res.json())
       .then(data => {

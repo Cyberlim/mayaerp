@@ -67,9 +67,10 @@ export async function getCache<T = any>(key: string): Promise<T | null> {
     return memoryHit;
   }
 
-  // 2. Fallback to L2 Upstash Redis
+  // 2. Fallback to L2 Upstash Redis (with fast 1.5s timeout guard so requests never stall)
   try {
-    const data = await redis.get<T>(key);
+    const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500));
+    const data = await Promise.race([redis.get<T>(key), timeoutPromise]);
     if (data !== null && data !== undefined) {
       // Warm L1 cache for subsequent instant reads
       setMemoryCache(key, data, DEFAULT_CACHE_TTL);

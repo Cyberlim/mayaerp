@@ -42,7 +42,8 @@ import {
   ShieldCheck,
   Sparkles,
   Edit3,
-  Check
+  Check,
+  Download
 } from "lucide-react";
 import ReceiptModal from "@/components/ReceiptModal";
 
@@ -254,8 +255,14 @@ export default function FinanceDashboard() {
   const router = useRouter();
 
   const [activeTab, setActiveTab] = useState<
-    "student_accounts" | "fee_records" | "categories" | "receipts" | "alerts" | "branch_course" | "payouts"
+    "student_accounts" | "fee_records" | "categories" | "receipts" | "alerts" | "branch_course" | "payouts" | "course_batch_report"
   >(() => getInitialFinanceFilter("tab", "activeTab", "student_accounts"));
+
+  // Course & Batch Fee Summary Report State
+  const [reportViewMode, setReportViewMode] = useState<"course" | "batch" | "course_batch">("course");
+  const [reportCourseFilter, setReportCourseFilter] = useState<string>("all");
+  const [reportBatchFilter, setReportBatchFilter] = useState<string>("all");
+  const [reportIncludeStudents, setReportIncludeStudents] = useState<boolean>(false);
 
   const [stats, setStats] = useState({ totalCollected: 0, totalReceivable: 0, activeStudentCount: 0 });
   const [transactions, setTransactions] = useState<any[]>([]);
@@ -1021,6 +1028,190 @@ export default function FinanceDashboard() {
     return { totalReceivable, totalCollected, totalOS, defaultersCount, recoveryRate };
   }, [students, courses, transactions]);
 
+  // Live Totals for Filtered Students in Student Fees tab
+  const filteredStudentsSummary = useMemo(() => {
+    let totalFee = 0;
+    let paidFee = 0;
+    let dueFee = 0;
+    filteredStudents.forEach(s => {
+      const summary = getStudentFeeSummary(s);
+      totalFee += summary.total;
+      paidFee += summary.paid;
+      dueFee += summary.balance;
+    });
+    return { totalFee, paidFee, dueFee, count: filteredStudents.length };
+  }, [filteredStudents, courses, transactions]);
+
+  // All Unique Batches across all students for Report Filters
+  const allUniqueBatches = useMemo(() => {
+    const bSet = new Set<string>();
+    students.forEach((s: any) => {
+      const b = getStudentBatch(s);
+      if (b) bSet.add(b);
+    });
+    return Array.from(bSet).sort().reverse();
+  }, [students, courses]);
+
+  // Course-wise, Batch-wise & Course+Batch Matrix Aggregations
+  const feeReportAggregation = useMemo(() => {
+    const resolveStudentCourse = (s: any) => {
+      const sCourseId = typeof s.selectedProgram === "object" ? s.selectedProgram?._id : (s.selectedProgram || s.selected_program);
+      const cObj = courses.find((c: any) =>
+        (c._id || c.id) === sCourseId ||
+        (c.code && s.courseCode && c.code === s.courseCode) ||
+        (c.name && s.courseName && c.name === s.courseName)
+      );
+      const courseId = (cObj?._id || cObj?.id || sCourseId || s.courseCode || s.courseName || "unknown").toString();
+      const courseName = cObj?.name || s.courseName || s.course_name || "Unassigned Course";
+      const courseCode = cObj?.code || s.courseCode || s.course_code || "-";
+      return { courseId, courseName, courseCode };
+    };
+
+    const filteredReportStudents = students.filter((s: any) => {
+      const { courseId } = resolveStudentCourse(s);
+      const batch = getStudentBatch(s) || "Unassigned";
+      const matchCourse = reportCourseFilter === "all" || courseId === reportCourseFilter;
+      const matchBatch = reportBatchFilter === "all" || batch === reportBatchFilter;
+      return matchCourse && matchBatch;
+    });
+
+    type Bucket = {
+      key: string;
+      courseId?: string;
+      courseName: string;
+      courseCode: string;
+      batch: string;
+      studentCount: number;
+      paidCount: number;
+      partialCount: number;
+      unpaidCount: number;
+      totalFee: number;
+      paidFee: number;
+      dueFee: number;
+    };
+
+    const courseMap = new Map<string, Bucket>();
+    const batchMap = new Map<string, Bucket>();
+    const matrixMap = new Map<string, Bucket>();
+
+    const allCoursesStatsMap = new Map<string, { totalFee: number; paidFee: number; dueFee: number; studentCount: number }>();
+
+    let grandTotalFee = 0;
+    let grandPaidFee = 0;
+    let grandDueFee = 0;
+    let grandPaidStudents = 0;
+    let grandPartialStudents = 0;
+    let grandUnpaidStudents = 0;
+
+    // Also compute global per-course totals for the Courses & Rates cards
+    students.forEach((s: any) => {
+      const { courseId } = resolveStudentCourse(s);
+      const summary = getStudentFeeSummary(s);
+      const prev = allCoursesStatsMap.get(courseId) || { totalFee: 0, paidFee: 0, dueFee: 0, studentCount: 0 };
+      prev.totalFee += summary.total;
+      prev.paidFee += summary.paid;
+      prev.dueFee += summary.balance;
+      prev.studentCount += 1;
+      allCoursesStatsMap.set(courseId, prev);
+    });
+
+    const studentRows: Array<{
+      id: string;
+      name: string;
+      rollNo: string;
+      courseName: string;
+      batch: string;
+      totalFee: number;
+      paidFee: number;
+      dueFee: number;
+      status: string;
+    }> = [];
+
+    filteredReportStudents.forEach((s: any) => {
+      const { courseId, courseName, courseCode } = resolveStudentCourse(s);
+      const batch = getStudentBatch(s) || "Unassigned";
+      const summary = getStudentFeeSummary(s);
+
+      grandTotalFee += summary.total;
+      grandPaidFee += summary.paid;
+      grandDueFee += summary.balance;
+      if (summary.status === "paid") grandPaidStudents++;
+      else if (summary.status === "partial") grandPartialStudents++;
+      else grandUnpaidStudents++;
+
+      const addToBucket = (map: Map<string, Bucket>, key: string, initBatch: string, initCourseName: string, initCourseCode: string) => {
+        let b = map.get(key);
+        if (!b) {
+          b = {
+            key,
+            courseId,
+            courseName: initCourseName,
+            courseCode: initCourseCode,
+            batch: initBatch,
+            studentCount: 0,
+            paidCount: 0,
+            partialCount: 0,
+            unpaidCount: 0,
+            totalFee: 0,
+            paidFee: 0,
+            dueFee: 0
+          };
+          map.set(key, b);
+        }
+        b.studentCount += 1;
+        if (summary.status === "paid") b.paidCount += 1;
+        else if (summary.status === "partial") b.partialCount += 1;
+        else b.unpaidCount += 1;
+        b.totalFee += summary.total;
+        b.paidFee += summary.paid;
+        b.dueFee += summary.balance;
+      };
+
+      addToBucket(courseMap, courseId, "All Batches", courseName, courseCode);
+      addToBucket(batchMap, batch, batch, reportCourseFilter === "all" ? "All Courses" : courseName, courseCode);
+      addToBucket(matrixMap, `${courseId}__${batch}`, batch, courseName, courseCode);
+
+      const fName = s.firstName || s.first_name || "";
+      const mName = s.middleName || s.middle_name || "";
+      const lName = s.lastName || s.last_name || "";
+      const fullName = (s.name || [fName, mName, lName].filter(Boolean).join(" ")).trim() || "Student";
+      studentRows.push({
+        id: s._id || s.id,
+        name: fullName,
+        rollNo: s.enrollmentNumber || s.enrollment_number || s.admissionNumber || s.admission_number || s.studentId || "N/A",
+        courseName,
+        batch,
+        totalFee: summary.total,
+        paidFee: summary.paid,
+        dueFee: summary.balance,
+        status: summary.status
+      });
+    });
+
+    const sortByDueDesc = (a: Bucket, b: Bucket) => b.totalFee - a.totalFee;
+    const courseRows = Array.from(courseMap.values()).sort(sortByDueDesc);
+    const batchRows = Array.from(batchMap.values()).sort((a, b) => b.batch.localeCompare(a.batch));
+    const matrixRows = Array.from(matrixMap.values()).sort((a, b) => a.courseName.localeCompare(b.courseName) || b.batch.localeCompare(a.batch));
+
+    return {
+      courseRows,
+      batchRows,
+      matrixRows,
+      studentRows,
+      allCoursesStatsMap,
+      totals: {
+        studentCount: filteredReportStudents.length,
+        paidStudents: grandPaidStudents,
+        partialStudents: grandPartialStudents,
+        unpaidStudents: grandUnpaidStudents,
+        totalFee: grandTotalFee,
+        paidFee: grandPaidFee,
+        dueFee: grandDueFee,
+        collectionPct: grandTotalFee > 0 ? Math.round((grandPaidFee / grandTotalFee) * 100) : 0
+      }
+    };
+  }, [students, courses, transactions, reportCourseFilter, reportBatchFilter]);
+
   // Filtered Transactions
   const filteredTransactions = useMemo(() => {
     return transactions.filter(t => {
@@ -1046,9 +1237,17 @@ export default function FinanceDashboard() {
     const studentReceipts = transactions.map(t => {
       const student = t.studentId || {};
       const course = t.courseId || {};
+      const breakupArr = Array.isArray(t.breakup) ? t.breakup : [];
+      const addonList = breakupArr
+        .filter((b: any) => b && b.isAddon)
+        .map((b: any) => ({
+          name: b.particulars || b.categoryName || b.category || "Add-on",
+          amount: Number(b.due ?? b.amount ?? 0)
+        }));
       return {
         _id: t._id || t.id,
         id: t._id || t.id,
+        studentId: t.studentId,
         type: "student",
         receiptType: "Student Fee Receipt",
         receiptNumber: t.receiptNumber || `RCP-STU-${t.id?.slice(-8).toUpperCase()}`,
@@ -1056,6 +1255,8 @@ export default function FinanceDashboard() {
         date: t.paymentDate || t.createdAt,
         name: `${student.firstName || ""} ${student.lastName || ""}`.trim() || "Student",
         idNumber: student.enrollmentNumber || student.admissionNumber || student.studentId || "N/A",
+        admissionNumber: student.admissionNumber || "N/A",
+        enrollmentNumber: student.enrollmentNumber || "N/A",
         program: course.name || "Academic Program",
         semester: t.semester || 1,
         academicYear: t.academicYear || "Year 1",
@@ -1065,6 +1266,9 @@ export default function FinanceDashboard() {
         paymentMethod: t.paymentMethod || "Cash",
         collectedBy: t.collectedBy || "Accounts Office",
         notes: t.notes || "",
+        breakup: breakupArr,
+        breakdown: breakupArr.length > 0 ? breakupArr : undefined,
+        addonItems: addonList.length > 0 ? addonList : undefined,
         items: [
           {
             description: `${t.categoryName || t.category || "Fee"} (${t.academicYear || "Year 1"}, Sem ${t.semester || 1})`,
@@ -1124,6 +1328,7 @@ export default function FinanceDashboard() {
   // Navigation Tabs with Clean Icons
   const tabList = [
     { id: "student_accounts", label: "Student Fees", icon: Users },
+    { id: "course_batch_report", label: "Course & Batch Report", icon: Layers },
     { id: "fee_records", label: "Payment History", icon: Clock },
     { id: "categories", label: "Fee Setup", icon: Settings },
     { id: "receipts", label: "Receipts", icon: FileText },
@@ -1131,6 +1336,288 @@ export default function FinanceDashboard() {
     { id: "payouts", label: "Staff Payments", icon: Briefcase },
     { id: "branch_course", label: "Courses & Rates", icon: GraduationCap },
   ];
+
+  // Print Course-wise / Batch-wise Fee Report cleanly on A4
+  const handlePrintCourseBatchReport = (
+    overrideMode?: "course" | "batch" | "course_batch",
+    includeStudentsOverride?: boolean
+  ) => {
+    const mode = overrideMode || reportViewMode;
+    const includeStudents = includeStudentsOverride ?? reportIncludeStudents;
+    const rows =
+      mode === "course"
+        ? feeReportAggregation.courseRows
+        : mode === "batch"
+          ? feeReportAggregation.batchRows
+          : feeReportAggregation.matrixRows;
+
+    const courseLabel =
+      reportCourseFilter === "all"
+        ? "All Courses"
+        : (courses.find(c => (c._id || c.id) === reportCourseFilter)?.name || "Selected Course");
+    const batchLabel = reportBatchFilter === "all" ? "All Batches" : `Batch ${reportBatchFilter}`;
+    const modeTitle =
+      mode === "course"
+        ? "Course-Wise Fee Collection & Dues Report"
+        : mode === "batch"
+          ? "Batch-Wise Fee Collection & Dues Report"
+          : "Course & Batch Wise Fee Collection & Dues Report";
+
+    const fmt = (n: number) => `₹${Math.round(Number(n) || 0).toLocaleString("en-IN")}`;
+    const escapeHtml = (str: any) =>
+      String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const nowStr = new Date().toLocaleString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+
+    const tableHeaders =
+      mode === "course"
+        ? `<th>S.No</th><th>Course</th><th>Code</th><th class="num">Students</th><th class="num">Paid / Unpaid</th><th class="num">Total Fees</th><th class="num">Paid Fees</th><th class="num">Due Fees</th><th class="num">% Paid</th>`
+        : mode === "batch"
+          ? `<th>S.No</th><th>Batch</th><th>Scope</th><th class="num">Students</th><th class="num">Paid / Unpaid</th><th class="num">Total Fees</th><th class="num">Paid Fees</th><th class="num">Due Fees</th><th class="num">% Paid</th>`
+          : `<th>S.No</th><th>Course</th><th>Batch</th><th class="num">Students</th><th class="num">Paid / Unpaid</th><th class="num">Total Fees</th><th class="num">Paid Fees</th><th class="num">Due Fees</th><th class="num">% Paid</th>`;
+
+    const tableRowsHtml = rows
+      .map((r, idx) => {
+        const pct = r.totalFee > 0 ? Math.round((r.paidFee / r.totalFee) * 100) : 0;
+        const col1 = mode === "batch" ? `Batch ${escapeHtml(r.batch)}` : escapeHtml(r.courseName);
+        const col2 =
+          mode === "course"
+            ? escapeHtml(r.courseCode)
+            : mode === "batch"
+              ? escapeHtml(r.courseName)
+              : `Batch ${escapeHtml(r.batch)}`;
+        return `
+          <tr>
+            <td>${idx + 1}</td>
+            <td><strong>${col1}</strong></td>
+            <td>${col2}</td>
+            <td class="num">${r.studentCount}</td>
+            <td class="num">${r.paidCount} / ${r.partialCount + r.unpaidCount}</td>
+            <td class="num"><strong>${fmt(r.totalFee)}</strong></td>
+            <td class="num paid">${fmt(r.paidFee)}</td>
+            <td class="num due">${fmt(r.dueFee)}</td>
+            <td class="num">${pct}%</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const studentSectionHtml = includeStudents && feeReportAggregation.studentRows.length > 0
+      ? `
+        <h3 class="section-title">Student-Wise Fee Breakdown (${feeReportAggregation.studentRows.length} Students)</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>S.No</th>
+              <th>Roll / Adm No</th>
+              <th>Student Name</th>
+              <th>Course</th>
+              <th>Batch</th>
+              <th class="num">Total Fees</th>
+              <th class="num">Paid Fees</th>
+              <th class="num">Due Fees</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${feeReportAggregation.studentRows
+              .map(
+                (st, i) => `
+                  <tr>
+                    <td>${i + 1}</td>
+                    <td class="mono">${escapeHtml(st.rollNo)}</td>
+                    <td><strong>${escapeHtml(st.name)}</strong></td>
+                    <td>${escapeHtml(st.courseName)}</td>
+                    <td>${escapeHtml(st.batch)}</td>
+                    <td class="num">${fmt(st.totalFee)}</td>
+                    <td class="num paid">${fmt(st.paidFee)}</td>
+                    <td class="num due">${fmt(st.dueFee)}</td>
+                    <td class="upper">${escapeHtml(st.status)}</td>
+                  </tr>
+                `
+              )
+              .join("")}
+          </tbody>
+        </table>
+      `
+      : "";
+
+    const html = `<!DOCTYPE html>
+      <html>
+        <head>
+          <meta charset="utf-8" />
+          <title>${escapeHtml(modeTitle)} - Maya Group of Institutions</title>
+          <style>
+            @page { size: A4 portrait; margin: 12mm; }
+            body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0f172a; margin: 0; padding: 12px; }
+            .header { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 14px; }
+            .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; text-transform: uppercase; }
+            .brand p { margin: 3px 0 0; font-size: 12px; color: #475569; font-weight: 600; }
+            .meta { text-align: right; font-size: 11px; color: #475569; line-height: 1.5; }
+            .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
+            .kpi { border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 10px; background: #f8fafc; }
+            .kpi span { display: block; font-size: 10px; font-weight: 700; text-transform: uppercase; color: #64748b; }
+            .kpi strong { display: block; font-size: 15px; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, monospace; }
+            .kpi.paid strong { color: #047857; }
+            .kpi.due strong { color: #be123c; }
+            table { width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 14px; }
+            th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
+            th { background: #f1f5f9; font-size: 10px; text-transform: uppercase; letter-spacing: 0.3px; color: #334155; }
+            th.num, td.num { text-align: right; font-family: ui-monospace, SFMono-Regular, monospace; }
+            td.paid { color: #047857; font-weight: 700; }
+            td.due { color: #be123c; font-weight: 700; }
+            td.mono { font-family: ui-monospace, SFMono-Regular, monospace; }
+            td.upper { text-transform: uppercase; font-size: 10px; font-weight: 700; }
+            tfoot td { background: #e2e8f0; font-weight: 800; font-size: 11.5px; }
+            .section-title { font-size: 13px; margin: 16px 0 8px; text-transform: uppercase; letter-spacing: 0.4px; border-left: 3px solid #1e40af; padding-left: 8px; }
+            .footer { display: flex; justify-content: space-between; margin-top: 24px; padding-top: 10px; border-top: 1px dashed #cbd5e1; font-size: 11px; color: #475569; }
+          </style>
+        </head>
+        <body>
+          <div class="header">
+            <div class="brand">
+              <h1>Maya Group of Institutions</h1>
+              <p>${escapeHtml(modeTitle)}</p>
+            </div>
+            <div class="meta">
+              <div><strong>Course:</strong> ${escapeHtml(courseLabel)} &nbsp;|&nbsp; <strong>Batch:</strong> ${escapeHtml(batchLabel)}</div>
+              <div><strong>Printed On:</strong> ${escapeHtml(nowStr)}</div>
+            </div>
+          </div>
+
+          <div class="kpis">
+            <div class="kpi">
+              <span>Total Students</span>
+              <strong>${feeReportAggregation.totals.studentCount}</strong>
+            </div>
+            <div class="kpi">
+              <span>Total Fees</span>
+              <strong>${fmt(feeReportAggregation.totals.totalFee)}</strong>
+            </div>
+            <div class="kpi paid">
+              <span>Paid Fees (${feeReportAggregation.totals.collectionPct}%)</span>
+              <strong>${fmt(feeReportAggregation.totals.paidFee)}</strong>
+            </div>
+            <div class="kpi due">
+              <span>Due Fees</span>
+              <strong>${fmt(feeReportAggregation.totals.dueFee)}</strong>
+            </div>
+          </div>
+
+          <table>
+            <thead>
+              <tr>${tableHeaders}</tr>
+            </thead>
+            <tbody>
+              ${tableRowsHtml || '<tr><td colspan="9" style="text-align:center;color:#64748b;">No records found for selected filters.</td></tr>'}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td colspan="3" style="text-align:right;">GRAND TOTAL :</td>
+                <td class="num">${feeReportAggregation.totals.studentCount}</td>
+                <td class="num">${feeReportAggregation.totals.paidStudents} / ${feeReportAggregation.totals.partialStudents + feeReportAggregation.totals.unpaidStudents}</td>
+                <td class="num">${fmt(feeReportAggregation.totals.totalFee)}</td>
+                <td class="num paid">${fmt(feeReportAggregation.totals.paidFee)}</td>
+                <td class="num due">${fmt(feeReportAggregation.totals.dueFee)}</td>
+                <td class="num">${feeReportAggregation.totals.collectionPct}%</td>
+              </tr>
+            </tfoot>
+          </table>
+
+          ${studentSectionHtml}
+
+          <div class="footer">
+            <div>Generated by Accounts & Finance Portal — Maya ERP</div>
+            <div>Authorized Signatory (Accounts Office)</div>
+          </div>
+        </body>
+      </html>`;
+
+    const iframe = document.createElement("iframe");
+    iframe.style.position = "fixed";
+    iframe.style.right = "0";
+    iframe.style.bottom = "0";
+    iframe.style.width = "0";
+    iframe.style.height = "0";
+    iframe.style.border = "0";
+    document.body.appendChild(iframe);
+    const doc = iframe.contentWindow?.document;
+    if (!doc) {
+      window.print();
+      return;
+    }
+    doc.open();
+    doc.write(html);
+    doc.close();
+    setTimeout(() => {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+      setTimeout(() => {
+        if (document.body.contains(iframe)) {
+          document.body.removeChild(iframe);
+        }
+      }, 2000);
+    }, 350);
+  };
+
+  // Export CSV for Course-wise / Batch-wise Report
+  const handleExportCourseBatchCSV = () => {
+    const rows =
+      reportViewMode === "course"
+        ? feeReportAggregation.courseRows
+        : reportViewMode === "batch"
+          ? feeReportAggregation.batchRows
+          : feeReportAggregation.matrixRows;
+    const headers = ["Course", "Code", "Batch", "Students", "Cleared", "Pending", "Total Fees", "Paid Fees", "Due Fees", "Collection %"];
+    const csvLines = [
+      headers.join(","),
+      ...rows.map(r => {
+        const pct = r.totalFee > 0 ? Math.round((r.paidFee / r.totalFee) * 100) : 0;
+        const esc = (v: any) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+        return [
+          esc(r.courseName),
+          esc(r.courseCode),
+          esc(r.batch),
+          r.studentCount,
+          r.paidCount,
+          r.partialCount + r.unpaidCount,
+          r.totalFee,
+          r.paidFee,
+          r.dueFee,
+          `${pct}%`
+        ].join(",");
+      }),
+      [
+        '"GRAND TOTAL"',
+        '""',
+        '""',
+        feeReportAggregation.totals.studentCount,
+        feeReportAggregation.totals.paidStudents,
+        feeReportAggregation.totals.partialStudents + feeReportAggregation.totals.unpaidStudents,
+        feeReportAggregation.totals.totalFee,
+        feeReportAggregation.totals.paidFee,
+        feeReportAggregation.totals.dueFee,
+        `"${feeReportAggregation.totals.collectionPct}%"`
+      ].join(",")
+    ];
+    const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `fee-report-${reportViewMode}-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   // Open Statement Sidebar with Fast SWR Client Cache & Instant Response
   const handleOpenStudentStatement = async (student: any, forceRefresh = false) => {
@@ -1697,26 +2184,33 @@ export default function FinanceDashboard() {
           const submittingYearObj = editFeeYears.find(y => y.year === feeForm.year);
           // Combine standard components with any selected other add-on fee items
           const componentsList: any[] = submittingYearObj && Array.isArray(submittingYearObj.components)
-            ? [...submittingYearObj.components]
+            ? submittingYearObj.components.map((c: any) => ({ ...c }))
             : [];
 
           selectedAddonFees.forEach(addon => {
             const aNorm = addon.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-            const alreadyExists = componentsList.some(c => (c.category || '').toLowerCase().replace(/[^a-z0-9]/g, '') === aNorm);
-            if (!alreadyExists) {
+            const existingComp = componentsList.find(c => (c.category || '').toLowerCase().replace(/[^a-z0-9]/g, '') === aNorm);
+            if (existingComp) {
+              existingComp.amount = Math.max(Number(existingComp.paid) || 0, Number(addon.amount) || 0);
+              existingComp.isAddon = true;
+            } else {
               componentsList.push({
                 category: addon.name,
                 amount: Number(addon.amount) || 0,
                 paid: 0,
+                isAddon: true,
                 frequency: "One Time"
               });
             }
           });
 
+          const addonNormSet = new Set(selectedAddonFees.map(a => a.name.toLowerCase().replace(/[^a-z0-9]/g, '')));
+
           if (componentsList.length > 0) {
             let remainToAllocate = paidAmount;
             componentsList.forEach((c: any) => {
               const cName = c.category || "Fee Item";
+              const cNorm = cName.toLowerCase().replace(/[^a-z0-9]/g, '');
               const baseDue = Number(c.amount) || 0;
               const prevPaid = Number(c.paid) || 0;
               const pendingDue = Math.max(0, baseDue - prevPaid);
@@ -1735,6 +2229,7 @@ export default function FinanceDashboard() {
                 due: baseDue,
                 paid: newPaid,
                 balance: newBal,
+                isAddon: Boolean(c.isAddon) || addonNormSet.has(cNorm),
                 dueDate: data.transaction.paymentDate
               });
             });
@@ -1744,6 +2239,16 @@ export default function FinanceDashboard() {
               receiptBreakdown[0].paid += remainToAllocate;
               yearPaidTotal += remainToAllocate;
             }
+          }
+
+          // Prefer server-persisted breakup if returned so DB and Receipt match 100%
+          const serverBreakup = Array.isArray(data.transaction.breakup) && data.transaction.breakup.length > 0
+            ? data.transaction.breakup
+            : null;
+          const finalBreakdown = serverBreakup || receiptBreakdown;
+          if (serverBreakup) {
+            yearGrossTotal = serverBreakup.reduce((s: number, b: any) => s + (Number(b.due) || 0), 0);
+            yearPaidTotal = serverBreakup.reduce((s: number, b: any) => s + (Number(b.paid) || 0), 0);
           }
 
           // Fallback if no specific components configured for this year
@@ -1828,7 +2333,7 @@ export default function FinanceDashboard() {
             semester: data.transaction.semester || feeForm.semester,
             academicYear: `Year ${feeForm.year}`,
             category: feeForm.category,
-            categoryName: catLabel,
+            categoryName: data.transaction.categoryName || (selectedAddonFees.length > 0 ? `${catLabel} + ${selectedAddonFees.map(a => a.name).join(', ')}` : catLabel),
             amount: Number(feeForm.amount),
             totalDue: yearGrossTotal,
             totalPaid: yearPaidTotal,
@@ -1837,15 +2342,17 @@ export default function FinanceDashboard() {
             paymentMethod: feeForm.paymentMethod,
             collectedBy: "Accounts Office",
             notes: feeForm.notes,
-            breakdown: receiptBreakdown,
+            breakdown: finalBreakdown,
+            addonItems: selectedAddonFees.length > 0 ? selectedAddonFees.map(a => ({ name: a.name, amount: Number(a.amount) || 0 })) : undefined,
             paymentsList: allPaymentsList,
             items: [
               {
-                description: `${catLabel} (Year ${feeForm.year}, Sem ${feeForm.semester})`,
+                description: `${data.transaction.categoryName || catLabel} (Year ${feeForm.year}, Sem ${feeForm.semester})`,
                 amount: Number(feeForm.amount)
               }
             ]
           });
+          setSelectedAddonFees([]);
           setIsReceiptModalOpen(true);
         }
       } else {
@@ -2449,13 +2956,36 @@ export default function FinanceDashboard() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 self-end sm:self-center">
-                    <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-white border border-blue-200/80 rounded-xl text-xs text-slate-600 font-semibold shadow-2xs">
-                      <span>Total</span>
+                  <div className="flex flex-wrap items-center gap-2 self-end sm:self-center">
+                    <span className="inline-flex items-center gap-2 px-3 py-1.5 bg-white border border-blue-200/80 rounded-xl text-xs text-slate-600 font-semibold shadow-2xs">
+                      <span>Total: <strong className="text-slate-900 font-black font-mono">{formatCurrency(filteredStudentsSummary.totalFee)}</strong></span>
+                      <span className="text-slate-300">|</span>
+                      <span>Paid: <strong className="text-emerald-700 font-black font-mono">{formatCurrency(filteredStudentsSummary.paidFee)}</strong></span>
+                      <span className="text-slate-300">|</span>
+                      <span>Due: <strong className="text-rose-600 font-black font-mono">{formatCurrency(filteredStudentsSummary.dueFee)}</strong></span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-blue-200/80 rounded-xl text-xs text-slate-600 font-semibold shadow-2xs">
                       <strong className="text-slate-900 font-black">{filteredStudents.length} students</strong>
                       <span className="text-slate-300">•</span>
-                      <span className="text-blue-600 font-bold">Showing {visibleStudents.length} loaded</span>
+                      <span className="text-blue-600 font-bold">Showing {visibleStudents.length}</span>
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReportCourseFilter(selectedCourse);
+                        if (selectedYear && selectedYear !== "all" && !selectedYear.startsWith("year-")) {
+                          setReportBatchFilter(selectedYear);
+                        } else {
+                          setReportBatchFilter("all");
+                        }
+                        setReportViewMode(selectedCourse !== "all" ? "batch" : "course");
+                        setActiveTab("course_batch_report");
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Course / Batch Print</span>
+                    </button>
                   </div>
                 </div>
 
@@ -2726,6 +3256,8 @@ export default function FinanceDashboard() {
                                   <div className="flex items-center justify-end gap-1">
                                     <button
                                       onClick={() => {
+                                        const txnBreakup = Array.isArray(t.breakup) && t.breakup.length > 0 ? t.breakup : undefined;
+                                        const txnAddons = txnBreakup ? txnBreakup.filter((b: any) => b.isAddon).map((b: any) => ({ name: b.particulars || b.category, amount: Number(b.due ?? b.amount ?? 0) })) : undefined;
                                         setSelectedReceiptForModal({
                                           type: "student",
                                           receiptType: "Student Fee Receipt",
@@ -2734,6 +3266,8 @@ export default function FinanceDashboard() {
                                           date: t.paymentDate,
                                           name: `${student.firstName || ""} ${student.lastName || ""}`.trim() || "Student",
                                           idNumber: student.enrollmentNumber || student.admissionNumber || "N/A",
+                                          admissionNumber: student.admissionNumber || "N/A",
+                                          enrollmentNumber: student.enrollmentNumber || "N/A",
                                           program: t.courseId?.name || "Program",
                                           semester: t.semester || 1,
                                           academicYear: t.academicYear || "Year 1",
@@ -2743,6 +3277,8 @@ export default function FinanceDashboard() {
                                           paymentMethod: t.paymentMethod,
                                           collectedBy: t.collectedBy || "Accounts Office",
                                           notes: t.notes,
+                                          breakdown: txnBreakup,
+                                          addonItems: txnAddons && txnAddons.length > 0 ? txnAddons : undefined,
                                           items: [{ description: `${t.categoryName || "Fee"}`, amount: Number(t.amount) }]
                                         });
                                         setIsReceiptModalOpen(true);
@@ -3120,56 +3656,452 @@ export default function FinanceDashboard() {
             {/* ========================================================================= */}
             {activeTab === "branch_course" && (
               <div className="space-y-4">
-                <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex justify-between items-center">
+                <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-wrap justify-between items-center gap-3">
                   <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Academic Course Tuition Setup</h3>
-                    <p className="text-xs text-slate-400">Default tuition fees configured per program</p>
+                    <h3 className="font-bold text-slate-900 text-sm">Academic Course Tuition Setup & Live Fee Summary</h3>
+                    <p className="text-xs text-slate-400">Default tuition rates along with total assessed, paid, and due fees per program</p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportCourseFilter("all");
+                      setReportBatchFilter("all");
+                      setReportViewMode("course");
+                      setActiveTab("course_batch_report");
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-colors cursor-pointer shadow-xs"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> Print All Courses & Batches Report
+                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                  {courses.map((c: any) => (
-                    <div key={c._id || c.id} className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
-                      <div>
-                        <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-md text-[10px] font-bold uppercase tracking-wider mb-2 inline-block">
-                          {c.code || "COURSE"}
-                        </span>
-                        <h4 className="font-bold text-slate-900 text-sm mb-0.5">{c.name}</h4>
-                        <p className="text-xs text-slate-400 font-medium mb-3">Duration: {c.duration || 4} Years</p>
+                  {courses.map((c: any) => {
+                    const cId = (c._id || c.id || "").toString();
+                    const cStats = feeReportAggregation.allCoursesStatsMap.get(cId) || { totalFee: 0, paidFee: 0, dueFee: 0, studentCount: 0 };
+                    const cPct = cStats.totalFee > 0 ? Math.round((cStats.paidFee / cStats.totalFee) * 100) : 0;
+
+                    return (
+                      <div key={c._id || c.id} className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between space-y-3">
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-2">
+                            <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-md text-[10px] font-bold uppercase tracking-wider inline-block">
+                              {c.code || "COURSE"}
+                            </span>
+                            <span className="text-[11px] font-bold text-slate-500">
+                              {cStats.studentCount} Students • {cPct}% Paid
+                            </span>
+                          </div>
+                          <h4 className="font-bold text-slate-900 text-sm mb-0.5">{c.name}</h4>
+                          <p className="text-xs text-slate-400 font-medium mb-3">Duration: {c.duration || 4} Years • Base Rate: {formatCurrency(c.tuitionFee)}</p>
+
+                          {/* Live Course Fee Stats */}
+                          <div className="grid grid-cols-3 gap-2 p-2.5 bg-slate-50 rounded-xl border border-slate-100 text-xs">
+                            <div>
+                              <span className="text-[10px] font-bold text-slate-400 uppercase block">Total Fees</span>
+                              <span className="font-mono font-black text-slate-900 text-xs">{formatCurrency(cStats.totalFee)}</span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-bold text-emerald-600 uppercase block">Paid</span>
+                              <span className="font-mono font-black text-emerald-700 text-xs">{formatCurrency(cStats.paidFee)}</span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-bold text-rose-500 uppercase block">Due</span>
+                              <span className="font-mono font-black text-rose-600 text-xs">{formatCurrency(cStats.dueFee)}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReportCourseFilter(cId);
+                              setReportBatchFilter("all");
+                              setReportViewMode("batch");
+                              setActiveTab("course_batch_report");
+                            }}
+                            className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold rounded-lg text-xs transition-colors border border-emerald-200 inline-flex items-center gap-1 cursor-pointer"
+                            title="View & Print Batch-wise Total, Paid and Due Fees"
+                          >
+                            <Printer className="w-3 h-3" /> Batches & Print
+                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <Link
+                              href={`/dashboard/finance/course-fees/${c._id || c.id}`}
+                              className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-lg text-xs transition-colors border border-indigo-200"
+                              title="Configure Fee Structure by Batch & Year"
+                            >
+                              Structure →
+                            </Link>
+                            <button
+                              onClick={() => {
+                                setEditingCourse(c);
+                                setCourseFeeForm({
+                                  tuitionFee: String(c.tuitionFee || 0),
+                                  semesterFee: "",
+                                  applyToStudents: true
+                                });
+                                setIsCourseFeeModalOpen(true);
+                              }}
+                              className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg text-xs transition-colors cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* ========================================================================= */}
+            {/* SECTION 8: COURSE-WISE & BATCH-WISE FEE SUMMARY REPORT (PRINTABLE)        */}
+            {/* ========================================================================= */}
+            {activeTab === "course_batch_report" && (
+              <div className="space-y-4">
+                {/* Report Controls Bar */}
+                <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs space-y-3">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div>
+                      <h3 className="font-black text-slate-900 text-base flex items-center gap-2">
+                        <Layers className="w-4 h-4 text-indigo-600" />
+                        Course-Wise &amp; Batch-Wise Fee Report
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        View total fees, paid fees, and due fees grouped by Course or Batch, and print institutional A4 reports.
+                      </p>
+                    </div>
+
+                    {/* Action Buttons */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={reportIncludeStudents}
+                          onChange={e => setReportIncludeStudents(e.target.checked)}
+                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span>Include Student List in Print</span>
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={handleExportCourseBatchCSV}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-bold rounded-xl text-xs transition-colors cursor-pointer shadow-2xs"
+                      >
+                        <Download className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Export CSV</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handlePrintCourseBatchReport()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl text-xs transition-colors cursor-pointer shadow-sm"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>Print {reportViewMode === "course" ? "Course-Wise" : reportViewMode === "batch" ? "Batch-Wise" : "Course & Batch"} Report</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Mode Switcher & Course / Batch Filters */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
+                    {/* View Mode Pills */}
+                    <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                      <button
+                        type="button"
+                        onClick={() => setReportViewMode("course")}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          reportViewMode === "course"
+                            ? "bg-white text-indigo-700 shadow-xs font-black"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        Course-Wise
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReportViewMode("batch")}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          reportViewMode === "batch"
+                            ? "bg-white text-indigo-700 shadow-xs font-black"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        Batch-Wise
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReportViewMode("course_batch")}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          reportViewMode === "course_batch"
+                            ? "bg-white text-indigo-700 shadow-xs font-black"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        Course + Batch Matrix
+                      </button>
+                    </div>
+
+                    {/* Dropdown Filters */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative">
+                        <select
+                          value={reportCourseFilter}
+                          onChange={e => setReportCourseFilter(e.target.value)}
+                          className="appearance-none pl-8 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:outline-none cursor-pointer"
+                        >
+                          <option value="all">All Courses ({courses.length})</option>
+                          {courses.map((c: any) => (
+                            <option key={c._id || c.id} value={(c._id || c.id).toString()}>
+                              {c.name} ({c.code})
+                            </option>
+                          ))}
+                        </select>
+                        <GraduationCap className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       </div>
 
-                      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-                        <div>
-                          <p className="text-[10px] text-slate-400 font-medium uppercase">Tuition Fee</p>
-                          <p className="text-base font-bold font-mono text-blue-600">{formatCurrency(c.tuitionFee)}</p>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Link
-                            href={`/dashboard/finance/course-fees/${c._id || c.id}`}
-                            className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold rounded-lg text-xs transition-colors border border-indigo-200"
-                            title="Configure Fee Structure by Batch & Year"
-                          >
-                            Structure & Batches →
-                          </Link>
-                          <button
-                            onClick={() => {
-                              setEditingCourse(c);
-                              setCourseFeeForm({
-                                tuitionFee: String(c.tuitionFee || 0),
-                                semesterFee: "",
-                                applyToStudents: true
-                              });
-                              setIsCourseFeeModalOpen(true);
-                            }}
-                            className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg text-xs transition-colors cursor-pointer"
-                          >
-                            Edit
-                          </button>
-                        </div>
+                      <div className="relative">
+                        <select
+                          value={reportBatchFilter}
+                          onChange={e => setReportBatchFilter(e.target.value)}
+                          className="appearance-none pl-8 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:outline-none cursor-pointer"
+                        >
+                          <option value="all">All Batches ({allUniqueBatches.length})</option>
+                          {allUniqueBatches.map((b: string) => (
+                            <option key={b} value={b}>Batch {b}</option>
+                          ))}
+                        </select>
+                        <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      </div>
+
+                      {(reportCourseFilter !== "all" || reportBatchFilter !== "all") && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReportCourseFilter("all");
+                            setReportBatchFilter("all");
+                          }}
+                          className="px-2.5 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 rounded-xl border border-dashed border-rose-200 cursor-pointer flex items-center gap-1"
+                        >
+                          <X className="w-3.5 h-3.5" /> Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Summary Strip for Current Filter */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">
+                      Filtered Students
+                    </span>
+                    <div className="text-xl font-black text-slate-900 font-mono mt-1">
+                      {feeReportAggregation.totals.studentCount}
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {feeReportAggregation.totals.paidStudents} Cleared • {feeReportAggregation.totals.partialStudents + feeReportAggregation.totals.unpaidStudents} Pending
+                    </span>
+                  </div>
+
+                  <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">
+                      Total Fees (Assessed)
+                    </span>
+                    <div className="text-xl font-black text-slate-900 font-mono mt-1">
+                      {formatCurrency(feeReportAggregation.totals.totalFee)}
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      Net structured amount
+                    </span>
+                  </div>
+
+                  <div className="bg-emerald-50/60 p-4 rounded-2xl border border-emerald-200/80 shadow-xs">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-emerald-700 block">
+                      Paid Fees ({feeReportAggregation.totals.collectionPct}%)
+                    </span>
+                    <div className="text-xl font-black text-emerald-700 font-mono mt-1">
+                      {formatCurrency(feeReportAggregation.totals.paidFee)}
+                    </div>
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      Collected so far
+                    </span>
+                  </div>
+
+                  <div className="bg-rose-50/60 p-4 rounded-2xl border border-rose-200/80 shadow-xs">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-rose-700 block">
+                      Due Fees (Pending)
+                    </span>
+                    <div className="text-xl font-black text-rose-600 font-mono mt-1">
+                      {formatCurrency(feeReportAggregation.totals.dueFee)}
+                    </div>
+                    <span className="text-[11px] font-semibold text-rose-600">
+                      Balance receivable
+                    </span>
+                  </div>
+                </div>
+
+                {/* Main Breakdown Table */}
+                {(() => {
+                  const displayRows =
+                    reportViewMode === "course"
+                      ? feeReportAggregation.courseRows
+                      : reportViewMode === "batch"
+                        ? feeReportAggregation.batchRows
+                        : feeReportAggregation.matrixRows;
+
+                  return (
+                    <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase font-black text-[10px] tracking-wider">
+                            <tr>
+                              <th className="py-3.5 px-4 w-12">S.No</th>
+                              <th className="py-3.5 px-4">
+                                {reportViewMode === "batch" ? "Batch" : "Course"}
+                              </th>
+                              <th className="py-3.5 px-4">
+                                {reportViewMode === "course"
+                                  ? "Code"
+                                  : reportViewMode === "batch"
+                                    ? "Course Scope"
+                                    : "Batch"}
+                              </th>
+                              <th className="py-3.5 px-3 text-right">Students</th>
+                              <th className="py-3.5 px-3 text-right">Cleared / Due</th>
+                              <th className="py-3.5 px-3 text-right">Total Fees</th>
+                              <th className="py-3.5 px-3 text-right">Paid Fees</th>
+                              <th className="py-3.5 px-3 text-right">Due Fees</th>
+                              <th className="py-3.5 px-4 w-40">Progress</th>
+                              <th className="py-3.5 px-4 text-right">Action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 font-semibold text-slate-700">
+                            {displayRows.length > 0 ? (
+                              displayRows.map((row, idx) => {
+                                const pct = row.totalFee > 0 ? Math.round((row.paidFee / row.totalFee) * 100) : 0;
+                                return (
+                                  <tr key={row.key} className="hover:bg-slate-50/80 transition-colors">
+                                    <td className="py-3 px-4 font-mono text-slate-400">{idx + 1}</td>
+                                    <td className="py-3 px-4">
+                                      <span className="font-black text-slate-900 text-xs">
+                                        {reportViewMode === "batch" ? `Batch ${row.batch}` : row.courseName}
+                                      </span>
+                                    </td>
+                                    <td className="py-3 px-4">
+                                      <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-bold text-[10px]">
+                                        {reportViewMode === "course"
+                                          ? row.courseCode
+                                          : reportViewMode === "batch"
+                                            ? row.courseName
+                                            : `Batch ${row.batch}`}
+                                      </span>
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-mono font-bold text-slate-800">
+                                      {row.studentCount}
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-mono text-[11px]">
+                                      <span className="text-emerald-700 font-bold">{row.paidCount}</span>
+                                      <span className="text-slate-300 mx-1">/</span>
+                                      <span className="text-rose-600 font-bold">{row.partialCount + row.unpaidCount}</span>
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-mono font-black text-slate-900">
+                                      {formatCurrency(row.totalFee)}
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-mono font-black text-emerald-700">
+                                      {formatCurrency(row.paidFee)}
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-mono font-black text-rose-600">
+                                      {formatCurrency(row.dueFee)}
+                                    </td>
+                                    <td className="py-3 px-4">
+                                      <div className="flex items-center gap-2">
+                                        <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
+                                          <div
+                                            style={{ width: `${Math.min(100, pct)}%` }}
+                                            className={`h-full rounded-full ${pct >= 80 ? "bg-emerald-500" : pct >= 40 ? "bg-amber-500" : "bg-rose-500"}`}
+                                          />
+                                        </div>
+                                        <span className="font-mono text-[10px] font-black text-slate-600 w-8 text-right">
+                                          {pct}%
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                                      {reportViewMode === "course" && row.courseId ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setReportCourseFilter(row.courseId!);
+                                            setReportBatchFilter("all");
+                                            setReportViewMode("batch");
+                                          }}
+                                          className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                                        >
+                                          Batches →
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (row.courseId && reportCourseFilter === "all" && reportViewMode === "course_batch") {
+                                              setSelectedCourse(row.courseId);
+                                            } else if (reportCourseFilter !== "all") {
+                                              setSelectedCourse(reportCourseFilter);
+                                            }
+                                            if (row.batch && row.batch !== "All Batches" && row.batch !== "Unassigned") {
+                                              setSelectedYear(row.batch);
+                                            }
+                                            setActiveTab("student_accounts");
+                                          }}
+                                          className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                                        >
+                                          Students →
+                                        </button>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            ) : (
+                              <tr>
+                                <td colSpan={10} className="py-12 text-center text-slate-400">
+                                  No fee records found for the selected Course / Batch filters.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                          {displayRows.length > 0 && (
+                            <tfoot className="bg-slate-100/90 border-t-2 border-slate-300 font-black text-xs text-slate-900">
+                              <tr>
+                                <td colSpan={3} className="py-3.5 px-4 text-right uppercase tracking-wider">
+                                  Grand Total :
+                                </td>
+                                <td className="py-3.5 px-3 text-right font-mono">{feeReportAggregation.totals.studentCount}</td>
+                                <td className="py-3.5 px-3 text-right font-mono text-[11px]">
+                                  <span className="text-emerald-700">{feeReportAggregation.totals.paidStudents}</span>
+                                  <span className="text-slate-400 mx-1">/</span>
+                                  <span className="text-rose-600">{feeReportAggregation.totals.partialStudents + feeReportAggregation.totals.unpaidStudents}</span>
+                                </td>
+                                <td className="py-3.5 px-3 text-right font-mono">{formatCurrency(feeReportAggregation.totals.totalFee)}</td>
+                                <td className="py-3.5 px-3 text-right font-mono text-emerald-700">{formatCurrency(feeReportAggregation.totals.paidFee)}</td>
+                                <td className="py-3.5 px-3 text-right font-mono text-rose-600">{formatCurrency(feeReportAggregation.totals.dueFee)}</td>
+                                <td className="py-3.5 px-4 font-mono text-right">{feeReportAggregation.totals.collectionPct}%</td>
+                                <td className="py-3.5 px-4"></td>
+                              </tr>
+                            </tfoot>
+                          )}
+                        </table>
                       </div>
                     </div>
-                  ))}
-                </div>
+                  );
+                })()}
               </div>
             )}
           </>
@@ -3479,6 +4411,8 @@ export default function FinanceDashboard() {
                                               <button
                                                 onClick={() => {
                                                   const stu = studentStatementData?.student || selectedStudentForStatement;
+                                                  const txnBreakup = Array.isArray(t.breakup) && t.breakup.length > 0 ? t.breakup : undefined;
+                                                  const txnAddons = txnBreakup ? txnBreakup.filter((b: any) => b.isAddon).map((b: any) => ({ name: b.particulars || b.category, amount: Number(b.due ?? b.amount ?? 0) })) : undefined;
                                                   setSelectedReceiptForModal({
                                                     type: "student",
                                                     receiptType: "Student Fee Receipt",
@@ -3487,6 +4421,8 @@ export default function FinanceDashboard() {
                                                     date: t.paymentDate || t.createdAt,
                                                     name: `${stu?.firstName || ""} ${stu?.lastName || ""}`.trim() || "Student",
                                                     idNumber: stu?.enrollmentNumber || stu?.admissionNumber || stu?.studentId || "N/A",
+                                                    admissionNumber: stu?.admissionNumber || "N/A",
+                                                    enrollmentNumber: stu?.enrollmentNumber || "N/A",
                                                     program: stu?.selectedProgram?.name || stu?.courseName || "Course",
                                                     semester: t.semester,
                                                     academicYear: t.academicYear || `Year ${stu?.courseYear || 1}`,
@@ -3496,6 +4432,8 @@ export default function FinanceDashboard() {
                                                     paymentMethod: t.paymentMethod || "Cash",
                                                     disbursedBy: "Accounts Department",
                                                     notes: t.notes || "",
+                                                    breakdown: txnBreakup,
+                                                    addonItems: txnAddons && txnAddons.length > 0 ? txnAddons : undefined,
                                                     items: [
                                                       {
                                                         description: `${catName} (${t.academicYear || `Sem ${t.semester || 1}`})`,
@@ -3659,11 +4597,20 @@ export default function FinanceDashboard() {
                   });
                 }
 
-                // Add newly selected addon fees to the year gross and student gross if not already in ledger
-                const existingCompNames = new Set((selectedYrObj?.components || []).map((c: any) => (c.category || '').toLowerCase().replace(/[^a-z0-9]/g, '')));
-                const addonGrossAdd = selectedAddonFees
-                  .filter(a => !existingCompNames.has(a.name.toLowerCase().replace(/[^a-z0-9]/g, '')))
-                  .reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+                // Add newly selected addon fees (or edited price deltas for existing components) to year gross
+                let addonGrossAdd = 0;
+                const yrComps = selectedYrObj?.components || [];
+                selectedAddonFees.forEach(a => {
+                  const aNorm = a.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+                  const matched = yrComps.find((c: any) => (c.category || '').toLowerCase().replace(/[^a-z0-9]/g, '') === aNorm);
+                  const aAmt = Number(a.amount) || 0;
+                  if (matched) {
+                    const effectiveAmt = Math.max(Number(matched.paid) || 0, aAmt);
+                    addonGrossAdd += (effectiveAmt - (Number(matched.amount) || 0));
+                  } else {
+                    addonGrossAdd += aAmt;
+                  }
+                });
 
                 currentYrGross += addonGrossAdd;
                 const currentYrDisc = Number(selectedYrObj?.discount) || 0;
@@ -3921,9 +4868,13 @@ export default function FinanceDashboard() {
                                       program: selectedStudentForFee?.selectedProgram?.name || selectedStudentForFee?.courseName || "Course",
                                       academicYear: lastTxn.academicYear || `Year ${lastTxn.year || 1}`,
                                       semester: lastTxn.semester || 1,
+                                      category: lastTxn.category,
+                                      categoryName: lastTxn.categoryName,
                                       amount: Number(lastTxn.amount || 0),
                                       paymentMethod: lastTxn.paymentMethod || "Cash",
-                                      notes: lastTxn.notes
+                                      notes: lastTxn.notes,
+                                      breakdown: Array.isArray(lastTxn.breakup) && lastTxn.breakup.length > 0 ? lastTxn.breakup : undefined,
+                                      addonItems: Array.isArray(lastTxn.breakup) ? lastTxn.breakup.filter((b: any) => b.isAddon).map((b: any) => ({ name: b.particulars || b.category, amount: Number(b.due ?? b.amount ?? 0) })) : undefined
                                     };
                                     setSelectedReceiptForModal(matched);
                                     setIsReceiptModalOpen(true);
@@ -4302,11 +5253,14 @@ export default function FinanceDashboard() {
                                 {(() => {
                                   // Combine existing components with any selected other add-on fee items for real-time calculation
                                   const baseComps: any[] = (selectedYrObj?.components || []).map((c: any) => ({ ...c }));
-                                  const baseCompNames = new Set(baseComps.map((c: any) => (c.category || '').toLowerCase().replace(/[^a-z0-9]/g, '')));
 
                                   selectedAddonFees.forEach(addon => {
                                     const aNorm = addon.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-                                    if (!baseCompNames.has(aNorm)) {
+                                    const matched = baseComps.find((c: any) => (c.category || '').toLowerCase().replace(/[^a-z0-9]/g, '') === aNorm);
+                                    if (matched) {
+                                      matched.amount = Math.max(Number(matched.paid) || 0, Number(addon.amount) || 0);
+                                      matched.isAddon = true;
+                                    } else {
                                       baseComps.push({
                                         category: addon.name,
                                         amount: Number(addon.amount) || 0,
